@@ -1,0 +1,182 @@
+// ==UserScript==
+// @name         Pomofocus Study Dashboard
+// @namespace    sahil.study.dashboard
+// @version      0.5.0
+// @match        https://pomofocus.io/*
+// @grant        none
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+(() => {
+  'use strict';
+  const KEY='study-dashboard-v01', PAGE_ZOOM=.75, HEADER_ZOOM=.5;
+  const ORANGE_LIMIT=900, PREDICTION_DELAY=900;
+  const clamp=(x,a,b)=>Math.min(b,Math.max(a,x));
+  const dayKey=d=>[d.getFullYear(),d.getMonth()+1,d.getDate()].join('-');
+  const clock=(d=new Date())=>d.getHours()*3600+d.getMinutes()*60+d.getSeconds();
+  const timeSec=s=>{const [h,m]=String(s).split(':').map(Number);return h*3600+m*60;};
+  const pad=n=>String(n).padStart(2,'0');
+  const timeStr=s=>pad(Math.floor(s/3600))+':'+pad(Math.floor(s%3600/60));
+  const fmt=s=>{const m=Math.floor(Math.max(0,s)/60);return Math.floor(m/60)+'h '+pad(m%60)+'m';};
+  const read=()=>{try{return JSON.parse(localStorage.getItem(KEY))||{};}catch{return {};}};
+  const saved=read();
+  let config={start:'06:00',end:'21:00',target:10,...saved.config};
+  let day=dayKey(new Date()), total=saved.day===day?Math.max(0,Number(saved.total)||0):0;
+  let startAt=saved.day===day?(Number.isFinite(saved.startAt)?saved.startAt:total>0?timeSec(config.start):null):null;
+  let previous=null,panel=null,lastWrite='',lastRender=-1,storageOK=true;
+  function save(){
+    const data=JSON.stringify({config,day,total,startAt});
+    if(data===lastWrite)return;
+    try{localStorage.setItem(KEY,data);lastWrite=data;storageOK=true;}catch{storageOK=false;}
+  }
+  document.body.style.zoom=PAGE_ZOOM;
+  const text=e=>(e.textContent||'').trim().toLowerCase();
+  const visible=e=>e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';
+  function shrinkHeader(){
+    const logo=document.querySelector('img[src*="icon-white2.png"]');
+    const report=[...document.querySelectorAll('button')].find(b=>visible(b)&&text(b)==='report');
+    const setting=[...document.querySelectorAll('button')].find(b=>visible(b)&&text(b)==='setting');
+    const profile=document.querySelector('img[alt="user picture"]');
+    if(!logo||!report||!setting)return;
+    let header=logo.parentElement;
+    while(header&&header!==document.body&&(!header.contains(report)||!header.contains(setting)||(profile&&!header.contains(profile))))header=header.parentElement;
+    if(!header||header===document.body||header.querySelector('#sd-study-host')||[...header.querySelectorAll('button')].some(b=>text(b)==='pomodoro'))return;
+    if(header.dataset.sdHeader!=='1'){
+      header.style.zoom=HEADER_ZOOM;
+      header.dataset.sdHeader='1';
+    }
+  }
+  function detectMode(box){
+    const names=['pomodoro','short break','long break'];
+    const buttons=[...box.querySelectorAll('button')].filter(b=>visible(b)&&names.includes(text(b)));
+    if(buttons.length!==3)return null;
+    const scores=buttons.map(b=>{
+      const css=getComputedStyle(b);let score=0;
+      if(b.getAttribute('aria-pressed')==='true'||b.getAttribute('aria-selected')==='true'||b.getAttribute('data-state')==='active')score+=100;
+      if(css.backgroundColor!=='transparent'&&css.backgroundColor!=='rgba(0, 0, 0, 0)')score+=10;
+      score+=(parseInt(css.fontWeight)||400)/100;
+      return {button:b,score};
+    }).sort((a,b)=>b.score-a.score);
+    return scores[0].score===scores[1].score?null:text(scores[0].button)==='pomodoro'?'focus':'break';
+  }
+  function locate(){
+    const buttons=[...document.querySelectorAll('button')].filter(visible);
+    const pom=buttons.find(b=>text(b)==='pomodoro');
+    const timer=buttons.find(b=>/spacebar.*start\/pause/i.test(b.title))||buttons.find(b=>['start','pause','resume'].includes(text(b)));
+    if(!pom||!timer)return null;
+    let box=pom.parentElement;
+    while(box&&box!==document.body&&!box.contains(timer))box=box.parentElement;
+    if(!box||box===document.body)return null;
+    let match=document.title.match(/^(\d{1,3}):(\d{2})/);
+    if(!match){for(const el of box.querySelectorAll('div,span')){if(!visible(el)||el.children.length)continue;match=text(el).match(/^(\d{1,3}):(\d{2})$/);if(match)break;}}
+    const mode=detectMode(box);
+    return {box,sample:!match||!mode||Number(match[2])>59?null:{mode,left:Number(match[1])*60+Number(match[2]),running:text(timer)==='pause',at:Date.now(),day:dayKey(new Date())}};
+  }
+  function credit(a,b){
+    if(!a||!b||a.day!==b.day||a.mode!=='focus'||!a.running)return 0;
+    const elapsed=(b.at-a.at)/1000;if(elapsed<=0)return 0;
+    if(b.mode==='focus'&&b.left<=a.left){const delta=a.left-b.left;return delta<=elapsed+2?delta:0;}
+    return a.left<=3&&a.left<=elapsed+1?a.left:0;
+  }
+  function build(box){
+    const host=document.createElement('section');host.id='sd-study-host';
+    host.style.cssText='display:block;position:relative;left:50%;transform:translateX(-50%);width:min(580px, calc(100vw - 42px));max-width:none;margin:0 0 16px;padding:18px 20px;box-sizing:border-box;background:rgba(255,255,255,.1);border-radius:6px;color:white;text-align:left;';
+    const root=host.attachShadow({mode:'open'});
+    root.innerHTML=[
+      '<style>',
+      '*{box-sizing:border-box}.panel{width:100%;font-family:inherit;font-size:18px;line-height:1.4;color:white}',
+      '.head,.summary,.row{display:flex;justify-content:space-between;align-items:center;gap:12px}',
+      '.head{font-size:17px;font-weight:bold}.summary{margin-top:7px;font-size:28px;font-weight:bold;font-variant-numeric:tabular-nums}',
+      '.track-area{padding:30px 4px 33px}.track{position:relative;height:26px;background:rgba(0,0,0,.15);border-radius:5px}',
+      '.fill,.gap{position:absolute;height:100%;border-radius:3px}.fill{left:0;background:rgba(255,255,255,.7)}',
+      '.marker{position:absolute;width:3px;height:38px;top:-6px;background:white;transform:translateX(-50%);z-index:3}',
+      '.marker span{position:absolute;left:50%;transform:translateX(-50%);white-space:nowrap;font-size:13px;font-weight:bold}',
+      '.marker.edge-start span{left:0;transform:none}.marker.edge-end span{left:0;transform:translateX(-100%)}',
+      '.actual span{bottom:40px}.ideal span{top:40px}.ideal{background:rgba(255,255,255,.75);z-index:2}',
+      '.stats{display:grid;grid-template-columns:1fr 1fr;gap:13px 16px;margin-top:4px;text-align:center}',
+      '.stat{background:rgba(0,0,0,.09);border-radius:5px;padding:8px 4px;min-width:0}.label{font-size:14px;opacity:.85}',
+      '.value{font-size:23px;font-weight:bold;margin-top:3px;font-variant-numeric:tabular-nums}.note{font-size:12px;margin-top:3px;opacity:.9}',
+      '.row{margin-top:10px;font-size:15px}.status{margin-top:9px;text-align:center;font-size:12px;opacity:.75}',
+      'button{background:rgba(255,255,255,.17);color:white;font:inherit;font-weight:bold;border:0;border-radius:4px;padding:5px 10px;cursor:pointer}',
+      'button:hover{background:rgba(255,255,255,.25)}#settings{width:30px;height:30px;padding:5px;display:grid;place-items:center}#settings svg{width:19px;height:19px;display:block}',
+      'input{width:120px;padding:5px;border:0;border-radius:4px;background:rgba(255,255,255,.9);color:#333;font:inherit}',
+      'form{border-top:1px solid rgba(255,255,255,.3);margin-top:12px;padding-top:10px;font-size:16px}form[hidden]{display:none}',
+      'label{display:flex;align-items:center;justify-content:space-between;margin:8px 0;gap:10px}small{display:block;opacity:.8;margin:8px 0;font-size:13px}#error{color:#ffb5b5}',
+      '</style>',
+      '<div class="panel"><div class="head"><span>Daily study target</span><button type="button" id="settings" title="Settings" aria-label="Settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2h4l.6 3 2 .9 2.6-1.7 2.8 2.8-1.7 2.6.9 2 3 .6v4l-3 .6-.9 2 1.7 2.6-2.8 2.8-2.6-1.7-2 .9-.6 3h-4l-.6-3-2-.9-2.6 1.7L2 21.4l1.7-2.6-.9-2-3-.6v-4l3-.6.9-2L2 7l2.8-2.8 2.6 1.7 2-.9z" transform="translate(1 0) scale(.86)"/><circle cx="11.3" cy="12.2" r="3.3"/></svg></button></div>',
+      '<div class="summary"><span id="total"></span><span id="percent"></span></div>',
+      '<div class="track-area"><div class="track"><div class="fill"></div><div class="gap"></div><div class="marker actual"><span>Actual</span></div><div class="marker ideal"><span>Ideal</span></div></div></div>',
+      '<div class="stats"><div class="stat"><div class="label">Schedule</div><div class="value" id="schedule"></div></div>',
+      '<div class="stat"><div class="label">Projected total</div><div class="value" id="prediction"></div><div class="note" id="predictionNote"></div></div>',
+      '<div class="stat"><div class="label">Current pace</div><div class="value" id="currentPace"></div></div>',
+      '<div class="stat"><div class="label">Required pace</div><div class="value" id="requiredPace"></div><div class="note" id="feasibility"></div></div></div>',
+      '<div class="row"><span>Break allowance</span><strong id="allowance"></strong></div><div class="status" id="status"></div>',
+      '<form hidden><label>Today’s start time<input id="start" type="time"></label><small>Leave blank to begin automatically with the first focus session.</small>',
+      '<label>Day ends<input id="end" type="time" required></label><label>Target (hours)<input id="target" type="number" min=".25" max="24" step=".25" required></label>',
+      '<label>Today’s studied hours<input id="manual" type="number" min="0" max="24" step="any" placeholder="Unchanged"></label><small>Enter existing study time only to correct today’s total.</small>',
+      '<div id="error"></div><button type="submit">Save</button></form></div>'
+    ].join('');
+    const $=id=>root.getElementById(id),form=root.querySelector('form');
+    $('settings').onclick=()=>{form.hidden=!form.hidden;if(!form.hidden){$('start').value=startAt===null?'':timeStr(startAt);$('end').value=config.end;$('target').value=config.target;$('manual').value='';$('error').textContent='';}};
+    for(const event of ['keydown','keyup','keypress'])root.addEventListener(event,e=>e.stopPropagation());
+    form.onsubmit=e=>{
+      e.preventDefault();
+      const end=timeSec($('end').value),target=Number($('target').value),start=$('start').value?timeSec($('start').value):null,manual=$('manual').value;
+      const nextTotal=manual===''?total:Number(manual)*3600;
+      if(!Number.isFinite(end)||!Number.isFinite(target)||target<=0||target>24||!Number.isFinite(nextTotal)||nextTotal<0||nextTotal>86400||(start!==null&&(!Number.isFinite(start)||start>=end||start>clock()))||(start===null&&nextTotal>0)){$('error').textContent='Check the start time, end time and target.';return;}
+      config.end=$('end').value;config.target=target;startAt=start;total=Math.round(nextTotal);
+      previous=locate()?.sample||null;save();form.hidden=true;lastRender=-1;tick();
+    };
+    box.insertAdjacentElement('beforebegin',host);panel={host,root,$};lastRender=-1;
+  }
+  function feasibility(pace,needed){
+    if(needed===0)return ['Target achieved','#8cf0a8'];
+    if(pace>60)return ['Unachievable','#cccccc'];
+    if(pace>55)return ['Critical','#ff8989'];
+    if(pace>50)return ['Difficult','#ffc16b'];
+    if(pace>45)return ['Demanding','#ffeb80'];
+    return ['Manageable','#8cf0a8'];
+  }
+  function render(){
+    if(!panel)return;
+    const {root,$}=panel,now=clock(),target=config.target*3600,end=timeSec(config.end);
+    const elapsed=startAt===null?0:Math.max(0,now-startAt),windowLength=startAt===null?0:Math.max(0,end-startAt),remaining=Math.max(0,end-now);
+    const expected=windowLength>0?target*clamp(elapsed/windowLength,0,1):0,gap=total-expected,pace=elapsed>0?total/elapsed:null;
+    const predicted=remaining===0&&startAt!==null?total:elapsed<PREDICTION_DELAY||pace===null||pace>1.02?null:total+clamp(pace,0,1)*remaining;
+    const needed=Math.max(0,target-total),required=needed===0?0:remaining>0?needed/remaining*60:Infinity,allowance=remaining-needed;
+    const [label,colorF]=feasibility(required,needed);
+    const actualPct=clamp(total/target*100,0,100),idealPct=clamp(expected/target*100,0,100);
+    const color=gap>=0?'#8cf0a8':gap>=-ORANGE_LIMIT?'#ffc16b':'#ff8989';
+    $('total').textContent=fmt(total)+' / '+fmt(target);$('percent').textContent=Math.floor(total/target*100)+'%';
+    for(const [selector,pct] of [['.actual',actualPct],['.ideal',idealPct]]){
+      const marker=root.querySelector(selector);marker.style.left=pct+'%';
+      marker.classList.toggle('edge-start',pct<5);marker.classList.toggle('edge-end',pct>95);
+    }
+    root.querySelector('.fill').style.width=Math.min(actualPct,idealPct)+'%';
+    const segment=root.querySelector('.gap');segment.style.left=Math.min(actualPct,idealPct)+'%';segment.style.width=Math.abs(actualPct-idealPct)+'%';segment.style.background=color;
+    $('schedule').textContent=startAt===null?'Not started':Math.abs(gap)<60?'On track':(gap>=0?'+':'−')+fmt(Math.abs(gap));
+    $('schedule').style.color=startAt===null?'white':color;
+    $('prediction').textContent=predicted===null?'—':fmt(predicted);$('prediction').style.color=predicted===null?'white':predicted>=target?'#8cf0a8':'#ffb0a0';
+    $('predictionNote').textContent=startAt===null?'Waiting for day start':predicted!==null?'':elapsed<PREDICTION_DELAY?'Available after 15 min':'Check study start time';
+    $('currentPace').textContent=pace===null?'—':pace>1.02?'Check start':Math.round(clamp(pace,0,1)*60)+' min/h';
+    $('requiredPace').textContent=needed===0?'Done':required>60?'Impossible':Math.ceil(required)+' min/h';
+    $('requiredPace').style.color=colorF;$('feasibility').textContent=label;$('feasibility').style.color=colorF;
+    $('allowance').textContent=allowance>=0?fmt(allowance):'Short by '+Math.ceil(-allowance/60)+'m';$('allowance').style.color=allowance<0?'#cccccc':colorF;
+  }
+  function renderStatus(sample){
+    if(!panel)return;
+    panel.$('status').textContent=!storageOK?'Storage unavailable':!sample?'Timer or mode not detected':sample.mode==='break'?'Break · Not counting':sample.running?'Focus timer running':startAt===null?'Waiting for first study session':'Focus timer paused';
+  }
+  function tick(){
+    const today=dayKey(new Date());if(today!==day){day=today;total=0;startAt=null;previous=null;lastRender=-1;}
+    shrinkHeader();
+    const found=locate();
+    if(found?.box&&(!panel||!panel.host.isConnected))build(found.box);
+    const sample=found?.sample||null;
+    if(startAt===null&&sample?.mode==='focus'&&sample.running){startAt=clock();lastRender=-1;}
+    total+=credit(previous,sample);previous=sample;save();renderStatus(sample);
+    const minute=Math.floor(Date.now()/60000);if(minute!==lastRender&&panel){render();lastRender=minute;}
+  }
+  function run(){tick();setInterval(tick,1000);document.addEventListener('visibilitychange',tick);}
+  if(navigator.locks?.request){navigator.locks.request(KEY,{ifAvailable:true},lock=>{if(!lock)return;run();return new Promise(()=>{});}).catch(run);}else run();
+})();
